@@ -4,3 +4,4 @@ poc.py
 .DS_Store
 test*.csv
 test*.DELIMITED
+tmp/

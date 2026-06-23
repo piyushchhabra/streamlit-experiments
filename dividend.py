@@ -53,12 +53,24 @@ class HDFC(Bank):
     def sanitise(self, stri):
         return stri.strip()
 
+    def _parse_line(self, line):
+        parts = [p.strip() for p in line.split(",")]
+        if len(parts) != 7:
+            raise ValueError("Invalid HDFC line")
+        # New export: dt, summary, rNumber, vdt, debit, credit, closingBalance
+        # Old export: dt, summary, vdt, debit, credit, rNumber, closingBalance
+        if parts[3].count("/") == 2:
+            dt, summary, rNumber, vdt, debit, credit, closingBalance = parts
+        else:
+            dt, summary, vdt, debit, credit, rNumber, closingBalance = parts
+        return dt, summary, vdt, debit, credit, rNumber, closingBalance
+
     def load_data(self, string_data):
         res = []
         for line in string_data:
             if line.count(",") == 6:
-                dt, summary, vdt, debit, credit, rNumber, closingBalance = line.split(",")
-                if dt is not None and dt.count("/") == 2:
+                dt = line.split(",")[0].strip()
+                if dt.count("/") == 2:
                     res.append(line)
         return res
 
@@ -70,7 +82,7 @@ class HDFC(Bank):
             'Credit Amount': []
         }
         for line in valid_lines:
-            dt, summary, vdt, debit, credit, rNumber, closingBalance = line.split(",")
+            dt, summary, vdt, debit, credit, rNumber, closingBalance = self._parse_line(line)
             creditAmount = float(credit) if len(credit) > 0 else 0
             if creditAmount > 0 and self.is_dividend(summary):
                 res_dividend += creditAmount
@@ -99,7 +111,7 @@ class HDFC(Bank):
             'Amount': []
         }
         for line in valid_lines:
-            dt, summary, vdt, debit, credit, rNumber, closingBalance = map(str.strip, line.split(","))
+            dt, summary, vdt, debit, credit, rNumber, closingBalance = self._parse_line(line)
             creditAmount = float(credit) if len(credit) > 0 else 0
             debitAmount = float(debit) if len(debit) > 0 else 0
             targetAmount = debitAmount if (transaction_type == "DEBIT") else creditAmount
