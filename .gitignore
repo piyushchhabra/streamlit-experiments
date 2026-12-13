@@ -5,3 +5,5 @@ poc.py
 test*.csv
 test*.DELIMITED
 tmp/
+.cursor/
+scripts/analyze_bank_statement.py

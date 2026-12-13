@@ -1,5 +1,6 @@
 import streamlit as st
 import pandas as pd
+import re
 from abc import ABC, abstractmethod
 from datetime import datetime
 
@@ -25,6 +26,13 @@ def format_inr(n):
             groups.append(s[i:i+2])
         i += 2 if i > 0 else 3
     return ','.join(groups)[::-1]
+
+
+def format_inr_decimals(n):
+    paise_total = int(round(float(n) * 100))
+    sign = "-" if paise_total < 0 else ""
+    rupees, paise = divmod(abs(paise_total), 100)
+    return f"{sign}{format_inr(rupees)}.{paise:02d}"
 
 
 class Bank(ABC):
@@ -65,7 +73,63 @@ class HDFC(Bank):
             dt, summary, vdt, debit, credit, rNumber, closingBalance = parts
         return dt, summary, vdt, debit, credit, rNumber, closingBalance
 
+    def _load_fixed_width_data(self, string_data):
+        date_re = re.compile(r"^\d{2}/\d{2}/\d{2}$")
+        spans = None
+        in_table = False
+        expect_divider_after_header = False
+        txns = []
+
+        for raw_line in string_data:
+            line = raw_line.rstrip("\r\n")
+            if line.startswith("--------") and len(re.findall(r"-+", line)) == 7:
+                spans = [(m.start(), m.end()) for m in re.finditer(r"-+", line)]
+                if expect_divider_after_header:
+                    in_table = True
+                    expect_divider_after_header = False
+                continue
+            if "Date" in line and "Narration" in line and "Closing Balance" in line:
+                expect_divider_after_header = True
+                in_table = False
+                continue
+            if "**Continue**" in line or line.startswith("********"):
+                in_table = False
+                continue
+            if not in_table or not spans or not line.strip():
+                continue
+
+            dt = line[spans[0][0]:spans[0][1]].strip()
+            narration_chunk = line[spans[1][0]:spans[1][1]]
+            ref = line[spans[2][0]:spans[2][1]].strip()
+            vdt = line[spans[3][0]:spans[3][1]].strip()
+            debit = line[spans[4][0]:spans[4][1]].strip()
+            credit = line[spans[5][0]:spans[5][1]].strip()
+            balance = line[spans[6][0]:].strip()
+
+            if date_re.match(dt):
+                txns.append({
+                    "dt": dt,
+                    "narration": narration_chunk,
+                    "ref": ref.replace(",", " "),
+                    "vdt": vdt,
+                    "debit": debit.replace(",", ""),
+                    "credit": credit.replace(",", ""),
+                    "balance": balance.replace(",", ""),
+                })
+            elif txns and not dt and not vdt and not debit and not credit and not balance and narration_chunk.strip():
+                txns[-1]["narration"] += narration_chunk
+
+        res = []
+        for t in txns:
+            summary = t["narration"].strip().replace(",", " ")
+            res.append(f"{t['dt']},{summary},{t['ref']},{t['vdt']},{t['debit']},{t['credit']},{t['balance']}")
+        return res
+
     def load_data(self, string_data):
+        fixed_width_lines = self._load_fixed_width_data(string_data)
+        if fixed_width_lines:
+            return fixed_width_lines
+
         res = []
         for line in string_data:
             if line.count(",") == 6:
@@ -121,7 +185,7 @@ class HDFC(Bank):
 
             summary_filter_passed = True
             if contains_text and len(contains_text.strip()) > 0:
-                summary_filter_passed = contains_text.lower() in summary.lower()
+                summary_filter_passed = contains_text.strip().lower() in summary.lower()
 
             if from_date <= line_date <= to_date and targetAmount >= threshold_amount and targetAmount <= max_amount and summary_filter_passed:
                 res_dataframe['Date'].append(dt)
@@ -216,7 +280,7 @@ class SBI(Bank):
 
             summary_filter_passed = True
             if contains_text and len(contains_text.strip()) > 0:
-                summary_filter_passed = contains_text.lower() in summary.lower()
+                summary_filter_passed = contains_text.strip().lower() in summary.lower()
 
             if from_date <= line_date <= to_date and targetAmount >= threshold_amount and targetAmount <= max_amount and summary_filter_passed:
                 res_dataframe['Date'].append(dt)
@@ -253,14 +317,29 @@ def calculate_dividend(valid_lines, bank):
 def analyse_statement(valid_lines, bank, transaction_type, threshold_amount, max_amount, from_date, to_date, contains_text):
     try:
         return get_processor(bank).analyse(valid_lines, transaction_type, threshold_amount, max_amount, from_date, to_date, contains_text)
-    except:
-        st.session_state["processing_error"] = "Error while analysing statement. Please try again later"
-        st.session_state["processing_success"] = False
+    except Exception as e:
+        st.error(f"Error while analysing statement: {e}")
+        return None
+
+
+def credits_containing(valid_lines, bank, needles, from_date, to_date):
+    data = get_processor(bank).analyse(
+        valid_lines, "CREDIT", 0.001, 10**12, from_date, to_date, ""
+    )
+    needles_l = [n.lower() for n in needles]
+    matched = {"Date": [], "Summary": [], "Amount": []}
+    for i, summary in enumerate(data["Summary"]):
+        summary_l = summary.lower()
+        if any(n in summary_l for n in needles_l):
+            matched["Date"].append(data["Date"][i])
+            matched["Summary"].append(summary)
+            matched["Amount"].append(data["Amount"][i])
+    return matched
 
 
 def process_statement_file(uploaded_file, bank):
     try:
-        stringio = StringIO(uploaded_file.getvalue().decode("utf-8"))
+        stringio = StringIO(uploaded_file.getvalue().decode("utf-8-sig", errors="replace"))
         all = stringio.getvalue().split("\n")
         with st.spinner(text="Ingesting Statement..."):
             st.session_state["valid_lines"] = load_statement(all, bank)
@@ -269,7 +348,7 @@ def process_statement_file(uploaded_file, bank):
             st.session_state["processing_success"] = True
     except:
         st.session_state["processing_error"] = "Error while processing file. Please make sure you are uploading " \
-                                               "correct csv file. We currently support only HDFC and SBI bank's " \
+                                               "correct CSV or TXT file. We currently support only HDFC and SBI bank's " \
                                                "statements for calculating dividend. "
         st.session_state["processing_success"] = False
 
@@ -279,7 +358,7 @@ with st.sidebar:
     bank = st.selectbox(
         'Choose your Bank?', ('Select Here', 'HDFC', 'SBI'))
     st.write("Please choose your bank before uploading the statement")
-    uploaded_file = st.file_uploader("Choose file for bank statement", type=["csv", "DELIMITED"])
+    uploaded_file = st.file_uploader("Choose file for bank statement", type=["csv", "DELIMITED", "txt"])
     if uploaded_file is not None:
         if bank == 'Select Here':
             st.session_state["processing_error"] = "Bank not selected. Please select bank first and try again."
@@ -293,7 +372,7 @@ with st.sidebar:
 
 st.title('Calculate your dividend')
 st.write(
-    "This is a simple utility to calculate the total dividend you received from your stock investments. Just upload your bank statement in CSV format in the left panel. We currently support only HDFC and SBI bank's statements.")
+    "This is a simple utility to calculate the total dividend you received from your stock investments. Just upload your bank statement in CSV or TXT format in the left panel. We currently support only HDFC and SBI bank's statements.")
 if st.session_state.get("processing_error") is not None:
     st.error(st.session_state.get("processing_error"), icon="🚨")
 if st.session_state.get("processing_success"):
@@ -329,12 +408,13 @@ def get_date_range(valid_lines, bank):
 
 
 if st.session_state.get("valid_lines") is not None:
-    with st.spinner(text="Analysing"):
-        valid_lines = st.session_state.get("valid_lines")
-        st.header('Detailed statement analysis', divider='rainbow')
+    valid_lines = st.session_state.get("valid_lines")
+    st.header('Detailed statement analysis')
+    st.divider()
 
-        min_date, max_date = get_date_range(valid_lines, st.session_state.get("bank"))
+    min_date, max_date = get_date_range(valid_lines, st.session_state.get("bank"))
 
+    with st.form("analyse_form"):
         col1, col2, col3 = st.columns(3)
         with col1:
             transaction_type = st.selectbox(
@@ -350,6 +430,7 @@ if st.session_state.get("valid_lines") is not None:
                 'Max amount?', value=100000, step=500)
             st.caption(f"₹ {format_inr(max_amount)}")
 
+        from_date, to_date, contains_text = min_date, max_date, ""
         if min_date and max_date:
             col4, col5, col6 = st.columns(3)
             with col4:
@@ -359,15 +440,42 @@ if st.session_state.get("valid_lines") is not None:
             with col6:
                 contains_text = st.text_input("Contains (optional)", "", placeholder="Filter by text in summary (case-insensitive)")
 
-        
-        if st.button("Analyse", type="primary", key="button3"):
-            if threshold_amount >= max_amount:
-                st.error("Max amount should be greater than threshold amount")
-            else:
+        submitted = st.form_submit_button("Analyse", type="primary")
+
+    if submitted:
+        if threshold_amount >= max_amount:
+            st.error("Max amount should be greater than threshold amount")
+        elif not from_date or not to_date:
+            st.error("Could not determine date range from statement")
+        else:
+            with st.spinner(text="Analysing"):
                 result_data = analyse_statement(valid_lines, st.session_state.get("bank"), transaction_type,
-                                                    threshold_amount, max_amount, from_date, to_date, contains_text)
-                df2 = pd.DataFrame(result_data)
-                st.table(df2)
-                if not df2.empty:
-                    total_amount = pd.to_numeric(df2['Amount']).sum()
-                    st.subheader(f"Total Amount: :blue[₹ {format_inr(total_amount)}]")
+                                                threshold_amount, max_amount, from_date, to_date, contains_text)
+                if result_data is not None:
+                    df2 = pd.DataFrame(result_data)
+                    if df2.empty:
+                        st.info("No matching transactions found.")
+                    else:
+                        st.table(df2)
+                        total_amount = pd.to_numeric(df2['Amount']).sum()
+                        st.subheader(f"Total Amount: :blue[₹ {format_inr(total_amount)}]")
+
+    if st.button("DODO Payouts"):
+        if not min_date or not max_date:
+            st.error("Could not determine date range from statement")
+        else:
+            with st.spinner(text="Analysing"):
+                result_data = credits_containing(
+                    valid_lines,
+                    st.session_state.get("bank"),
+                    ("AIRWALLEX", "SARVAPANCHHI"),
+                    min_date,
+                    max_date,
+                )
+                df_dodo = pd.DataFrame(result_data)
+                if df_dodo.empty:
+                    st.info("No matching transactions found.")
+                else:
+                    st.table(df_dodo)
+                    total_amount = pd.to_numeric(df_dodo["Amount"]).sum()
+                    st.subheader(f"Total Amount: :blue[₹ {format_inr_decimals(total_amount)}]")
